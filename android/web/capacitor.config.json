@@ -1,0 +1,8 @@
+{
+  "appId": "app.nexus.messenger",
+  "appName": "Nexus",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "http"
+  }
+}
