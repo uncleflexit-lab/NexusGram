@@ -7,15 +7,15 @@ import { WebSocketServer, WebSocket } from "ws";
 import { mkdirSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 
-mkdirSync("./data", { recursive: true });
-const db = new Database("./data/nexus.db");
+const databasePath = process.env.DATABASE_PATH || "./data/nexus.db";
+mkdirSync(databasePath.substring(0, Math.max(databasePath.lastIndexOf("/"), 0)) || ".", { recursive: true });
+const db = new Database(databasePath);
 db.pragma("journal_mode = WAL");
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
     username TEXT UNIQUE NOT NULL,
-    phone TEXT UNIQUE,
     password_hash TEXT NOT NULL,
     bio TEXT DEFAULT '',
     avatar TEXT DEFAULT '',
@@ -68,70 +68,79 @@ function auth(req, res, next) {
   }
 }
 
-function publicUser(row, includePhone = false) {
+function publicUser(row) {
   if (!row) return null;
-  return {
-    id: row.id,
-    name: row.name,
-    username: row.username,
-    ...(includePhone ? { phone: row.phone } : {}),
-    bio: row.bio,
-    avatar: row.avatar
-  };
+  return { id: row.id, name: row.name, username: row.username, bio: row.bio, avatar: row.avatar };
 }
 
 app.get("/api/health", (_, res) => res.json({ ok: true, name: "Nexus" }));
 
 app.post("/api/auth/register", (req, res) => {
-  const { name, username, phone, password } = req.body;
-  if (!name?.trim() || !username?.trim() || !password?.trim()) {
-    return res.status(400).json({ error: "Имя, юзернейм и пароль обязательны" });
+  const { name, username, password } = req.body;
+  if (!name?.trim() || !username?.trim() || !password) {
+    return res.status(400).json({ error: "Ник, юзернейм и пароль обязательны" });
   }
-  const cleanUsername = username.trim().toLowerCase().replace(/[^a-z0-9_]/g, "");
-  if (cleanUsername.length < 3) return res.status(400).json({ error: "Юзернейм должен быть от 3 символов" });
+  const cleanUsername = username.trim().replace(/^@/, "").toLowerCase();
+  if (!/^[a-z0-9_]{3,32}$/.test(cleanUsername)) {
+    return res.status(400).json({ error: "Юзернейм: 3–32 латинских буквы, цифры или _" });
+  }
+  if (name.trim().length > 48) return res.status(400).json({ error: "Ник должен быть не длиннее 48 символов" });
+  if (Buffer.byteLength(password, "utf8") < 8 || Buffer.byteLength(password, "utf8") > 72) {
+    return res.status(400).json({ error: "Пароль должен содержать от 8 до 72 байт" });
+  }
   try {
-    const result = db.prepare("INSERT INTO users(name, username, phone, password_hash) VALUES (?, ?, ?, ?)").run(
-      name.trim(), cleanUsername, phone?.trim() || null, bcrypt.hashSync(password, 10)
+    const result = db.prepare("INSERT INTO users(name, username, password_hash) VALUES (?, ?, ?)").run(
+      name.trim(), cleanUsername, bcrypt.hashSync(password, 10)
     );
     const user = db.prepare("SELECT * FROM users WHERE id = ?").get(result.lastInsertRowid);
     const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: "30d" });
-    res.status(201).json({ token, user: publicUser(user, true) });
+    res.status(201).json({ token, user: publicUser(user) });
   } catch (error) {
-    res.status(409).json({ error: "Юзернейм или номер уже заняты" });
+    if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
+      return res.status(409).json({ error: "Этот юзернейм уже занят" });
+    }
+    console.error("Registration failed:", error);
+    res.status(500).json({ error: "Не удалось создать аккаунт" });
   }
 });
 
 app.post("/api/auth/login", (req, res) => {
   const { login, password } = req.body;
-  if (!login?.trim() || !password) return res.status(400).json({ error: "Введите логин и пароль" });
+  if (!login?.trim() || !password) return res.status(400).json({ error: "Введите юзернейм и пароль" });
   const value = login.trim().replace(/^@/, "").toLowerCase();
-  const user = db.prepare("SELECT * FROM users WHERE lower(username) = ? OR phone = ?").get(value, value);
+  const user = db.prepare("SELECT * FROM users WHERE username = ?").get(value);
   if (!user || !bcrypt.compareSync(password, user.password_hash)) {
-    return res.status(401).json({ error: "Неверный логин или пароль" });
+    return res.status(401).json({ error: "Неверный юзернейм или пароль" });
   }
   const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: "30d" });
-  res.json({ token, user: publicUser(user, true) });
+  res.json({ token, user: publicUser(user) });
 });
 
 app.get("/api/me", auth, (req, res) => {
   const user = db.prepare("SELECT * FROM users WHERE id = ?").get(req.user.id);
-  res.json(publicUser(user, true));
+  res.json(publicUser(user));
 });
 
 app.patch("/api/me", auth, (req, res) => {
   const current = db.prepare("SELECT * FROM users WHERE id = ?").get(req.user.id);
   const name = req.body.name?.trim() || current.name;
-  const username = (req.body.username?.trim() || current.username).replace(/^@/, "").toLowerCase().replace(/[^a-z0-9_]/g, "");
-  const phone = req.body.phone?.trim() || current.phone;
+  const username = (req.body.username?.trim() || current.username).replace(/^@/, "").toLowerCase();
   const bio = req.body.bio?.trim() ?? current.bio;
-  if (username.length < 3) return res.status(400).json({ error: "Юзернейм должен быть от 3 символов" });
+  if (!/^[a-z0-9_]{3,32}$/.test(username)) {
+    return res.status(400).json({ error: "Юзернейм: 3–32 латинских буквы, цифры или _" });
+  }
+  if (name.length > 48) return res.status(400).json({ error: "Ник должен быть не длиннее 48 символов" });
   try {
-    db.prepare("UPDATE users SET name=?, username=?, phone=?, bio=?, avatar=? WHERE id=?").run(
-      name, username, phone || null, bio, req.body.avatar ?? current.avatar, req.user.id
+    db.prepare("UPDATE users SET name=?, username=?, bio=?, avatar=? WHERE id=?").run(
+      name, username, bio, req.body.avatar ?? current.avatar, req.user.id
     );
-    res.json(publicUser(db.prepare("SELECT * FROM users WHERE id=?").get(req.user.id), true));
-  } catch {
-    res.status(409).json({ error: "Юзернейм или номер уже заняты" });
+    res.json(publicUser(db.prepare("SELECT * FROM users WHERE id=?").get(req.user.id)));
+  } catch (error) {
+    if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
+      return res.status(409).json({ error: "Этот юзернейм уже занят" });
+    }
+    console.error("Profile update failed:", error);
+    res.status(500).json({ error: "Не удалось сохранить профиль" });
   }
 });
 
@@ -146,15 +155,18 @@ app.get("/api/users/search", auth, (req, res) => {
 
 app.get("/api/chats", auth, (req, res) => {
   const chats = db.prepare(`
-    SELECT c.* FROM chats c
+    SELECT c.*,
+      (SELECT body FROM messages WHERE chat_id=c.id ORDER BY id DESC LIMIT 1) AS last_message,
+      (SELECT created_at FROM messages WHERE chat_id=c.id ORDER BY id DESC LIMIT 1) AS last_message_at
+    FROM chats c
     JOIN chat_members cm ON cm.chat_id=c.id
     WHERE cm.user_id=?
-    ORDER BY c.created_at DESC
+    ORDER BY COALESCE(last_message_at,c.created_at) DESC
   `).all(req.user.id);
   res.json(chats.map(chat => ({
     ...chat,
     members: db.prepare(`
-      SELECT u.id,u.name,u.username,u.phone,u.bio,u.avatar FROM users u
+      SELECT u.id,u.name,u.username,u.bio,u.avatar FROM users u
       JOIN chat_members cm ON cm.user_id=u.id WHERE cm.chat_id=? AND u.id != ?
     `).all(chat.id, req.user.id)
   })));
@@ -208,7 +220,7 @@ app.post("/api/chats/:chatId/messages", auth, (req, res) => {
   res.status(201).json(message);
 });
 
-const server = app.listen(port, "0.0.0.0", () => {
+const server = app.listen(port, process.env.HOST || "0.0.0.0", () => {
   console.log(`Nexus backend listening on http://0.0.0.0:${port}`);
 });
 const wss = new WebSocketServer({ server, path: "/ws" });

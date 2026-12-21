@@ -2,27 +2,42 @@ import "./style.css";
 
 const $ = (selector, scope = document) => scope.querySelector(selector);
 const logoURL = `${import.meta.env.BASE_URL}nexus.svg`;
+const configuredApiURL = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
 let token = localStorage.getItem("nexus_token");
 let me = null;
 let activeChat = null;
 let socket = null;
+let socketRetryTimer = null;
+let socketRetryDelay = 1000;
 
 function serverURL() {
-  return localStorage.getItem("nexus_server")
-    || (window.Capacitor?.isNativePlatform?.() ? "http://10.0.2.2:3001" : "http://localhost:3001");
+  return localStorage.getItem("nexus_server") || configuredApiURL;
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(serverURL() + path, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: "Bearer " + token } : {}),
-      ...options.headers
-    }
-  });
+  const baseURL = serverURL();
+  if (!baseURL) {
+    throw new Error("Сервер мессенджера не настроен. Нажмите «Адрес сервера» и укажите адрес API.");
+  }
+  let response;
+  try {
+    response = await fetch(baseURL + path, {
+      ...options,
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: "Bearer " + token } : {}),
+        ...options.headers
+      }
+    });
+  } catch {
+    throw new Error(`Не удалось подключиться к серверу ${baseURL}. Проверьте адрес и подключение к интернету.`);
+  }
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || "Ошибка сервера");
+  if (!response.ok) {
+    const error = new Error(data.error || "Ошибка сервера");
+    error.status = response.status;
+    throw error;
+  }
   return data;
 }
 
@@ -36,7 +51,6 @@ function icon(name, size = 24) {
     back: '<path d="M19 12H5M12 19l-7-7 7-7"/>',
     send: '<path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4z"/>',
     close: '<path d="M18 6L6 18M6 6l12 12"/>',
-    phone: '<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.9.32 1.78.6 2.63a2 2 0 0 1-.45 2.11L8 9.73a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.85.28 1.73.48 2.63.6A2 2 0 0 1 22 16.92z"/>',
     user: '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
     logout: '<path d="M10 17l5-5-5-5M15 12H3M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/>'
   };
@@ -63,15 +77,14 @@ function authScreen() {
         <h1>Nexus</h1>
         <p class="auth-subtitle">Общайтесь быстро и безопасно</p>
         <form id="auth-form">
-          <label class="field" id="name-field" hidden><span>Имя</span><input name="name" autocomplete="name"></label>
-          <label class="field"><span id="login-label">Номер или юзернейм</span><input name="login" required autocomplete="username"></label>
-          <label class="field" id="phone-field" hidden><span>Номер телефона</span><input name="phone" inputmode="tel" autocomplete="tel"></label>
+          <label class="field" id="name-field" hidden><span>Ник</span><input name="name" autocomplete="nickname" maxlength="48"></label>
+          <label class="field"><span id="login-label">Юзернейм</span><input name="username" required autocomplete="username" minlength="3" maxlength="32" autocapitalize="none" spellcheck="false"></label>
           <label class="field"><span>Пароль</span><input name="password" type="password" required autocomplete="current-password"></label>
           <p class="form-error" id="form-error"></p>
           <button class="primary-button" type="submit">Войти</button>
         </form>
         <button class="text-button" id="toggle-auth">Создать аккаунт</button>
-        <button class="text-button server-button" id="server-settings">Адрес сервера: ${escapeHTML(serverURL())}</button>
+        <button class="text-button server-button" id="server-settings">${serverURL() ? `API: ${escapeHTML(serverURL())}` : "Адрес сервера не настроен"}</button>
       </div>
     </main>`;
 
@@ -79,21 +92,32 @@ function authScreen() {
   $("#toggle-auth").addEventListener("click", () => {
     register = !register;
     $("#name-field").hidden = !register;
-    $("#phone-field").hidden = !register;
-    $("#login-label").textContent = register ? "Юзернейм" : "Номер или юзернейм";
+    $("#login-label").textContent = register ? "Юзернейм (латиница, цифры, _)" : "Юзернейм";
     $(".primary-button").textContent = register ? "Создать аккаунт" : "Войти";
     $("#toggle-auth").textContent = register ? "Уже есть аккаунт" : "Создать аккаунт";
-    $('[name="login"]').autocomplete = register ? "username" : "username";
+    $('[name="name"]').required = register;
+    $('[name="password"]').minLength = register ? 8 : 1;
+    $('[name="password"]').autocomplete = register ? "new-password" : "current-password";
   });
-  $("#server-settings").addEventListener("click", () => {
+  $("#server-settings").addEventListener("click", async () => {
     const value = prompt("Адрес API сервера Nexus", serverURL());
     if (!value) return;
     try {
       const url = new URL(value.trim());
-      if (!["http:", "https:"].includes(url.protocol)) throw new Error();
+      if (!["http:", "https:"].includes(url.protocol) || url.origin === "null") throw new Error();
+      if (location.protocol === "https:" && url.protocol !== "https:" && !["localhost", "127.0.0.1"].includes(url.hostname)) {
+        throw new Error("На опубликованном сайте API должен использовать HTTPS.");
+      }
       localStorage.setItem("nexus_server", url.origin);
-      $("#server-settings").textContent = "Адрес сервера: " + url.origin;
-    } catch {
+      $("#server-settings").textContent = "Проверяю API…";
+      await api("/api/health");
+      $("#server-settings").textContent = "API подключён: " + url.origin;
+      $("#form-error").textContent = "";
+    } catch (error) {
+      $("#server-settings").textContent = "API: " + escapeHTML(serverURL());
+      $("#form-error").textContent = error.message || "Введите корректный адрес сервера, например https://chat.example.com";
+    }
+    if (!serverURL()) {
       $("#form-error").textContent = "Введите корректный адрес сервера, например https://chat.example.com";
     }
   });
@@ -107,15 +131,19 @@ function authScreen() {
     try {
       let result;
       if (register) {
-        const username = form.get("login").trim();
+        const username = form.get("username").trim().replace(/^@/, "").toLowerCase();
+        if (!/^[a-z0-9_]{3,32}$/.test(username)) {
+          throw new Error("Юзернейм: от 3 до 32 латинских букв, цифр или _.");
+        }
+        if (form.get("password").length < 8) throw new Error("Пароль должен содержать не менее 8 символов.");
         result = await api("/api/auth/register", {
           method: "POST",
-          body: JSON.stringify({ name: form.get("name"), username, phone: form.get("phone"), password: form.get("password") })
+          body: JSON.stringify({ name: form.get("name").trim(), username, password: form.get("password") })
         });
       } else {
         result = await api("/api/auth/login", {
           method: "POST",
-          body: JSON.stringify({ login: form.get("login"), password: form.get("password") })
+          body: JSON.stringify({ login: form.get("username"), password: form.get("password") })
         });
       }
       token = result.token;
@@ -123,7 +151,7 @@ function authScreen() {
       localStorage.setItem("nexus_token", token);
       mainScreen();
     } catch (error) {
-      $("#form-error").textContent = error.message;
+      $("#form-error").textContent = error.message || "Не удалось выполнить запрос";
     } finally {
       button.disabled = false;
     }
@@ -165,9 +193,12 @@ async function renderChats(query = "") {
     });
     list.innerHTML = filtered.map(chat => {
       const person = chat.members?.[0];
+      const preview = chat.last_message
+        ? escapeHTML(chat.last_message)
+        : "Начните переписку";
       return `<button class="chat-row ${activeChat?.id === chat.id ? "active" : ""}" data-chat-id="${chat.id}">
         ${avatar(person, "large")}
-        <div class="chat-row-text"><div class="chat-row-name">${escapeHTML(chatTitle(chat))}</div><div class="chat-row-preview">Нажмите для открытия</div></div>
+        <div class="chat-row-text"><div class="chat-row-name">${escapeHTML(chatTitle(chat))}</div><div class="chat-row-preview">${preview}</div></div>
       </button>`;
     }).join("") || '<div class="chat-list-empty">Чатов пока нет</div>';
     document.querySelectorAll(".chat-row").forEach(row => row.addEventListener("click", () => openChat(Number(row.dataset.chatId), chats)));
@@ -250,19 +281,27 @@ async function openSearch() {
   $("#user-search").addEventListener("input", async event => {
     const q = event.target.value.trim();
     if (!q) return $("#user-results").innerHTML = "";
-    const users = await api("/api/users/search?q=" + encodeURIComponent(q));
-    $("#user-results").innerHTML = users.map(user => `
-      <button class="user-row" data-user-id="${user.id}">
-        ${avatar(user)}
-        <div><strong>${escapeHTML(user.name)}</strong><span>@${escapeHTML(user.username)}</span></div>
-      </button>
-    `).join("") || '<div class="chat-list-empty">Ничего не найдено</div>';
-    document.querySelectorAll(".user-row").forEach(row => row.addEventListener("click", async () => {
-      const chat = await api("/api/chats/direct", { method: "POST", body: JSON.stringify({ userId: Number(row.dataset.userId) }) });
-      closeModal();
-      await renderChats();
-      await openChat(chat.id);
-    }));
+    try {
+      const users = await api("/api/users/search?q=" + encodeURIComponent(q));
+      $("#user-results").innerHTML = users.map(user => `
+        <button class="user-row" data-user-id="${user.id}">
+          ${avatar(user)}
+          <div><strong>${escapeHTML(user.name)}</strong><span>@${escapeHTML(user.username)}</span></div>
+        </button>
+      `).join("") || '<div class="chat-list-empty">Ничего не найдено</div>';
+      document.querySelectorAll(".user-row").forEach(row => row.addEventListener("click", async () => {
+        try {
+          const chat = await api("/api/chats/direct", { method: "POST", body: JSON.stringify({ userId: Number(row.dataset.userId) }) });
+          closeModal();
+          await renderChats();
+          await openChat(chat.id);
+        } catch (error) {
+          $("#user-results").innerHTML = `<div class="chat-list-empty">${escapeHTML(error.message)}</div>`;
+        }
+      }));
+    } catch (error) {
+      $("#user-results").innerHTML = `<div class="chat-list-empty">${escapeHTML(error.message)}</div>`;
+    }
   });
   $("#user-search").focus();
 }
@@ -302,9 +341,8 @@ function openProfile() {
   modal.innerHTML = `
     <header class="modal-header"><strong>Редактирование профиля</strong><button class="icon-button" id="close-profile">${icon("close")}</button></header>
     <form id="profile-form" class="profile-form">
-      <label class="field"><span>Имя</span><input name="name" value="${escapeHTML(me.name)}"></label>
+      <label class="field"><span>Ник</span><input name="name" value="${escapeHTML(me.name)}" maxlength="48"></label>
       <label class="field"><span>Юзернейм</span><input name="username" value="${escapeHTML(me.username)}"></label>
-      <label class="field"><span>Телефон</span><input name="phone" value="${escapeHTML(me.phone || "")}" inputmode="tel"></label>
       <label class="field"><span>О себе</span><textarea name="bio" rows="3">${escapeHTML(me.bio || "")}</textarea></label>
       <label class="field"><span>Ссылка на фото профиля</span><input name="avatar" value="${escapeHTML(me.avatar || "")}" type="url" placeholder="https://..."></label>
       <button class="primary-button" type="submit">Сохранить</button>
@@ -332,17 +370,45 @@ function logout() {
   token = null;
   me = null;
   localStorage.removeItem("nexus_token");
+  clearTimeout(socketRetryTimer);
+  socketRetryTimer = null;
   socket?.close();
   authScreen();
 }
 
 function connectSocket() {
+  clearTimeout(socketRetryTimer);
+  socketRetryTimer = null;
   socket?.close();
+  if (!serverURL() || !token) return;
   const url = serverURL().replace(/^http/, "ws") + "/ws?token=" + encodeURIComponent(token);
-  socket = new WebSocket(url);
-  socket.addEventListener("message", event => {
-    const data = JSON.parse(event.data);
-    if (data.type === "message" && activeChat?.id === data.message.chat_id) loadMessages();
+  const connection = new WebSocket(url);
+  socket = connection;
+  connection.addEventListener("open", () => {
+    if (socket !== connection) return;
+    socketRetryDelay = 1000;
+  });
+  connection.addEventListener("message", event => {
+    if (socket !== connection) return;
+    try {
+      const data = JSON.parse(event.data);
+      if (data.type !== "message") return;
+      if (activeChat?.id === data.message.chat_id) loadMessages();
+      else renderChats($("#chat-search")?.value || "");
+    } catch (error) {
+      console.error("Invalid message from WebSocket:", error);
+    }
+  });
+  connection.addEventListener("close", () => {
+    if (socket !== connection) return;
+    if (!token || !serverURL()) return;
+    socketRetryTimer = setTimeout(() => {
+      socketRetryDelay = Math.min(socketRetryDelay * 2, 30000);
+      connectSocket();
+    }, socketRetryDelay);
+  });
+  connection.addEventListener("error", () => {
+    connection.close();
   });
 }
 
@@ -352,9 +418,15 @@ async function start() {
       me = await api("/api/me");
       mainScreen();
       return;
-    } catch {
-      localStorage.removeItem("nexus_token");
-      token = null;
+    } catch (error) {
+      if (error.status === 401) {
+        localStorage.removeItem("nexus_token");
+        token = null;
+      } else {
+        authScreen();
+        $("#form-error").textContent = error.message;
+        return;
+      }
     }
   }
   authScreen();
