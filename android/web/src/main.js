@@ -1,13 +1,15 @@
 import "./style.css";
 
 const $ = (selector, scope = document) => scope.querySelector(selector);
+const logoURL = `${import.meta.env.BASE_URL}nexus.svg`;
 let token = localStorage.getItem("nexus_token");
 let me = null;
 let activeChat = null;
 let socket = null;
 
 function serverURL() {
-  return localStorage.getItem("nexus_server") || "http://10.0.2.2:3001";
+  return localStorage.getItem("nexus_server")
+    || (window.Capacitor?.isNativePlatform?.() ? "http://10.0.2.2:3001" : "http://localhost:3001");
 }
 
 async function api(path, options = {}) {
@@ -57,7 +59,7 @@ function authScreen() {
   document.querySelector("#app").innerHTML = `
     <main class="auth-page">
       <div class="auth-card">
-        <img class="auth-logo" src="/nexus.svg" alt="Nexus">
+        <img class="auth-logo" src="${logoURL}" alt="Nexus">
         <h1>Nexus</h1>
         <p class="auth-subtitle">Общайтесь быстро и безопасно</p>
         <form id="auth-form">
@@ -140,7 +142,7 @@ async function mainScreen() {
         <button class="compose-button" id="new-chat" aria-label="Новый чат">${icon("edit")}</button>
       </aside>
       <section class="chat-pane" id="chat-pane">
-        <div class="empty-chat"><img src="/nexus.svg" alt=""><p>Выберите чат</p></div>
+        <div class="empty-chat"><img src="${logoURL}" alt=""><p>Выберите чат</p></div>
       </section>
     </div>
     <div class="overlay" id="overlay" hidden></div>
@@ -198,7 +200,7 @@ async function openChat(chatId, knownChats) {
     </form>`;
   $("#chat-back").addEventListener("click", () => {
     activeChat = null;
-    document.querySelector("#chat-pane").innerHTML = '<div class="empty-chat"><img src="/nexus.svg" alt=""><p>Выберите чат</p></div>';
+    document.querySelector("#chat-pane").innerHTML = `<div class="empty-chat"><img src="${logoURL}" alt=""><p>Выберите чат</p></div>`;
   });
   $("#composer").addEventListener("submit", async event => {
     event.preventDefault();

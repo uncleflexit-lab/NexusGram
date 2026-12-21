@@ -44,6 +44,22 @@ cd android
 
 APK появится в `android/web/android/app/build/outputs/apk/debug/` после успешной сборки Android-компонентов.
 
+Автоматическая сборка APK в репозитории пока не включена. Сборка требует доступа к Google Maven (`dl.google.com`) для загрузки Android Gradle Plugin.
+
+## GitHub Pages
+
+Сборка веб-клиента поддерживает путь GitHub Pages (`/NexusGram/`):
+
+```bash
+cd android/web
+npm ci
+GITHUB_PAGES=true npm run build
+```
+
+Сайт пока не опубликован. Для private-репозитория GitHub Pages зависит от плана аккаунта и требует включения в **Settings → Pages**.
+
+GitHub Pages хостит только статический клиент. Для чатов нужен отдельно запущенный backend с публичным HTTPS URL; укажите его кнопкой «Адрес сервера» на экране входа.
+
 Для эмулятора Android backend доступен по адресу `http://10.0.2.2:3001`. На физическом устройстве задайте адрес backend через кнопку «Адрес сервера» на экране входа.
 
 ## Безопасность и ограничения
